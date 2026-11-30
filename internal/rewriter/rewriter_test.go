@@ -109,10 +109,15 @@ func TestRewrite(t *testing.T) {
 		{
 			name:   "array_size",
 			input:  "SELECT ARRAY_SIZE(arr) FROM t",
-			expect: "SELECT len(arr) FROM t",
+			expect: "SELECT json_array_length(CAST(arr AS JSON)) FROM t",
 		},
 
 		// 9. OBJECT_CONSTRUCT
+		{
+			name:   "array_size of array_construct",
+			input:  "SELECT ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))",
+			expect: "SELECT json_array_length(CAST([1, 2, 3] AS JSON))",
+		},
 		{
 			name:   "object_construct",
 			input:  "SELECT OBJECT_CONSTRUCT('k1', v1, 'k2', v2)",
@@ -330,6 +335,36 @@ func TestRewrite(t *testing.T) {
 			name:   "variant to json",
 			input:  "CREATE TABLE t (data VARIANT)",
 			expect: "CREATE TABLE t (data JSON)",
+		},
+		{
+			name:   "object to json",
+			input:  "CREATE OR REPLACE TABLE TEST (OBJ OBJECT, TIME TIMESTAMPNTZ);",
+			expect: "CREATE OR REPLACE TABLE TEST (OBJ JSON, TIME TIMESTAMP);",
+		},
+		{
+			name:   "array to json",
+			input:  "CREATE TABLE t (a ARRAY, b array)",
+			expect: "CREATE TABLE t (a JSON, b JSON)",
+		},
+		{
+			name:   "structured object and array types",
+			input:  "CREATE TABLE t (a OBJECT(k INT, v VARCHAR), b ARRAY(OBJECT(x INT)), c INT)",
+			expect: "CREATE TABLE t (a JSON, b JSON, c INT)",
+		},
+		{
+			name:   "semi-structured names as columns untouched",
+			input:  "CREATE TABLE t (object VARCHAR, array INT, variant OBJECT)",
+			expect: "CREATE TABLE t (object VARCHAR, array INT, variant JSON)",
+		},
+		{
+			name:   "semi-structured names in strings untouched",
+			input:  "CREATE TABLE t (a OBJECT COMMENT 'array of object')",
+			expect: "CREATE TABLE t (a JSON COMMENT 'array of object')",
+		},
+		{
+			name:   "array and object functions untouched in ctas",
+			input:  "CREATE TABLE t AS SELECT ARRAY_AGG(x) a, OBJECT_CONSTRUCT('k', 1) o FROM s",
+			expect: "CREATE TABLE t AS SELECT ARRAY_AGG(x) a, {'k': 1} o FROM s",
 		},
 		{
 			name:   "timestamp_ntz to timestamp",

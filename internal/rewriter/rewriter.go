@@ -134,7 +134,8 @@ func splitStatements(sql string) []string {
 
 // extractFuncArgs extracts the arguments of a function call starting at the
 // opening paren position. Returns the list of top-level comma-separated args
-// and the index of the closing paren. Returns nil, -1 on failure.
+// and the index of the closing paren. Commas inside nested (), [] and {} do
+// not split arguments. Returns nil, -1 on failure.
 func extractFuncArgs(sql string, openParen int) ([]string, int) {
 	if openParen >= len(sql) || sql[openParen] != '(' {
 		return nil, -1
@@ -161,8 +162,10 @@ func extractFuncArgs(sql string, openParen int) ([]string, int) {
 			continue
 		}
 		switch ch {
-		case '(':
+		case '(', '[', '{':
 			depth++
+		case ']', '}':
+			depth--
 		case ')':
 			depth--
 			if depth == 0 {
@@ -439,13 +442,15 @@ func rewriteArrayConstruct(sql string) string {
 	})
 }
 
-// 8. ARRAY_SIZE(arr) → len(arr)
+// 8. ARRAY_SIZE(arr) → json_array_length(CAST(arr AS JSON)). ARRAY / VARIANT
+// columns are JSON, where len() would count characters; the cast keeps
+// native lists such as ARRAY_CONSTRUCT(...) working.
 func rewriteArraySize(sql string) string {
 	return replaceFuncCall(sql, "ARRAY_SIZE", func(args []string) string {
 		if len(args) < 1 {
-			return "len()"
+			return "json_array_length()"
 		}
-		return "len(" + args[0] + ")"
+		return "json_array_length(CAST(" + args[0] + " AS JSON))"
 	})
 }
 
@@ -610,12 +615,73 @@ var dataTypeReplacements = []struct {
 	{regexp.MustCompile(`(?i)\bNUMBER\s*\(\s*38\s*,\s*0\s*\)`), "BIGINT"},
 	// NUMBER(p,s) → DECIMAL(p,s)
 	{regexp.MustCompile(`(?i)\bNUMBER\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)`), "DECIMAL($1, $2)"},
-	// VARIANT → JSON
-	{regexp.MustCompile(`(?i)\bVARIANT\b`), "JSON"},
 	// TIMESTAMP_NTZ / _LTZ / _TZ are mapped for every statement by
 	// rewriteTimestampTypes.
 	// BINARY → BLOB
 	{regexp.MustCompile(`(?i)\bBINARY\b`), "BLOB"},
+}
+
+// VARIANT, OBJECT and ARRAY (with an optional structured-type parameter list
+// such as OBJECT(a INT) or ARRAY(INT)) are all JSON in DuckDB.
+var (
+	reAnySegment   = regexp.MustCompile(`(?s).+`)
+	reSemiTypeName = regexp.MustCompile(`(?i)\b(?:VARIANT|OBJECT|ARRAY)\b`)
+	rePrevWord     = regexp.MustCompile(`(\w+)\s*$`)
+)
+
+// notTypePrecedingWords are keywords after which OBJECT / ARRAY / VARIANT is
+// a name (table, alias, ...) rather than a column type.
+var notTypePrecedingWords = map[string]bool{
+	"TABLE": true, "VIEW": true, "EXISTS": true, "SCHEMA": true, "DATABASE": true,
+	"FROM": true, "JOIN": true, "INTO": true, "AS": true, "SELECT": true,
+	"DISTINCT": true, "WHERE": true, "AND": true, "OR": true, "NOT": true,
+	"ON": true, "BY": true, "THEN": true, "ELSE": true, "WHEN": true,
+}
+
+// rewriteSemiStructuredTypes rewrites the semi-structured type names in one
+// string-free segment of SQL. A name directly after '(', ',' or '.' (or
+// before '.') is a column or qualifier, not a type, and is left alone.
+func rewriteSemiStructuredTypes(seg string) string {
+	var out strings.Builder
+	cursor := 0
+	for _, m := range reSemiTypeName.FindAllStringIndex(seg, -1) {
+		a, b := m[0], m[1]
+		if a < cursor {
+			continue
+		}
+		before := strings.TrimRight(seg[:a], " \t\r\n")
+		if before == "" || strings.ContainsRune("(,.:", rune(before[len(before)-1])) {
+			continue
+		}
+		if w := rePrevWord.FindStringSubmatch(before); w != nil && notTypePrecedingWords[strings.ToUpper(w[1])] {
+			continue
+		}
+		rest := strings.TrimLeft(seg[b:], " \t\r\n")
+		if strings.HasPrefix(rest, ".") {
+			continue
+		}
+		end := b
+		if strings.HasPrefix(rest, "(") {
+			start := b + (len(seg[b:]) - len(rest))
+			depth := 0
+			for i := start; i < len(seg); i++ {
+				if seg[i] == '(' {
+					depth++
+				} else if seg[i] == ')' {
+					depth--
+					if depth == 0 {
+						end = i + 1
+						break
+					}
+				}
+			}
+		}
+		out.WriteString(seg[cursor:a])
+		out.WriteString("JSON")
+		cursor = end
+	}
+	out.WriteString(seg[cursor:])
+	return out.String()
 }
 
 // reNumberBare matches bare NUMBER (not followed by parens). Since Go regexp
@@ -632,6 +698,7 @@ func rewriteDataTypes(sql string) string {
 	for _, r := range dataTypeReplacements {
 		sql = r.pat.ReplaceAllString(sql, r.repl)
 	}
+	sql = replaceOutsideStrings(sql, reAnySegment, rewriteSemiStructuredTypes)
 	// Handle bare NUMBER (not followed by '(') — must run after NUMBER(p,s) rules
 	sql = reNumberWithContext.ReplaceAllStringFunc(sql, func(match string) string {
 		if strings.Contains(match, "(") {
