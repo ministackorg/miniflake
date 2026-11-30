@@ -6,6 +6,22 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **`OBJECT` and `ARRAY` column types.** `CREATE TABLE t (o OBJECT, a ARRAY)`
+  failed with `Type with name OBJECT does not exist`; both now map to
+  `JSON` like `VARIANT`, including structured forms (`OBJECT(a INT)`,
+  `ARRAY(INT)`) and `::OBJECT` / `::ARRAY` casts. Columns named `object`,
+  `array` or `variant`, and the words inside string literals, are left alone.
+- **`TIMESTAMPNTZ` / `TIMESTAMPLTZ` synonyms.** The underscore-less Snowflake
+  type names are accepted in DDL and casts.
+- **VARIANT / OBJECT / ARRAY results.** JSON columns are returned as valid
+  JSON text (`{"k":1}`) instead of Go's `map[k:1]`, and are typed `variant`
+  on the wire.
+- **`ARRAY_SIZE` on ARRAY / VARIANT columns.** It counted the characters of
+  the JSON text (`[1,2]` gave 5); it now returns the element count. Nested
+  calls such as `ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))` were also broken,
+  because commas inside `[...]` and `{...}` split the function arguments.
+
 ## [0.2.1] - 2026-11-18
 
 ### Added

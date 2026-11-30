@@ -597,6 +597,12 @@ func cellToString(v interface{}) string {
 		return fmt.Sprintf("%d.%09d", epoch, nanos)
 	case []byte:
 		return fmt.Sprintf("%x", val)
+	case map[string]interface{}, []interface{}:
+		// JSON columns (VARIANT / OBJECT / ARRAY) scan into Go maps and slices.
+		if b, err := json.Marshal(val); err == nil {
+			return string(b)
+		}
+		return fmt.Sprintf("%v", val)
 	case bool:
 		// Snowflake wire format encodes booleans as "1"/"0", not "true"/"false".
 		// gosnowflake accepts both (strconv.ParseBool), but

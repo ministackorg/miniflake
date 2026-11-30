@@ -192,3 +192,20 @@ func TestWireColumnTypes_DeclaredTemporalTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestWireTypeFromDeclared_JSON(t *testing.T) {
+	t.Parallel()
+	if got := wireTypeFromDeclared("JSON"); got != "variant" {
+		t.Errorf("JSON column wire type = %q, want variant", got)
+	}
+}
+
+func TestCellToString_JSONValues(t *testing.T) {
+	t.Parallel()
+	if got := cellToString(map[string]interface{}{"k": float64(1)}); got != `{"k":1}` {
+		t.Errorf("object = %s, want {\"k\":1}", got)
+	}
+	if got := cellToString([]interface{}{float64(1), "a"}); got != `[1,"a"]` {
+		t.Errorf("array = %s, want [1,\"a\"]", got)
+	}
+}

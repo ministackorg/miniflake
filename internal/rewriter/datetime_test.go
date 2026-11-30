@@ -39,6 +39,12 @@ func TestRewriteDateTime(t *testing.T) {
 		{"type name in string untouched", "SELECT 'TIMESTAMP_NTZ'", "SELECT 'TIMESTAMP_NTZ'"},
 		{"ddl still mapped", "CREATE TABLE t (c TIMESTAMP_NTZ, d TIMESTAMP_LTZ)", "CREATE TABLE t (c TIMESTAMP, d TIMESTAMPTZ)"},
 		{"cast ::variant", "SELECT x::VARIANT", "SELECT x::JSON"},
+		{"cast ::object", "SELECT x::OBJECT", "SELECT x::JSON"},
+		{"cast ::array", "SELECT x::array", "SELECT x::JSON"},
+		{"cast AS object", "SELECT CAST(x AS OBJECT)", "SELECT CAST(x AS JSON)"},
+		{"alias named object untouched", "SELECT x AS object FROM t", "SELECT x AS object FROM t"},
+		{"timestampntz synonym", "CREATE TABLE t (c TIMESTAMPNTZ, d TIMESTAMPLTZ, e TIMESTAMPTZ)", "CREATE TABLE t (c TIMESTAMP, d TIMESTAMPTZ, e TIMESTAMPTZ)"},
+		{"timestampntz cast", "SELECT x::TIMESTAMPNTZ(3)", "SELECT x::TIMESTAMP"},
 		{"to_timestamp_ntz", "SELECT TO_TIMESTAMP_NTZ('2026-01-02')", "SELECT CAST('2026-01-02' AS TIMESTAMP)"},
 		{"to_timestamp_tz", "SELECT TO_TIMESTAMP_TZ(s)", "SELECT CAST(s AS TIMESTAMPTZ)"},
 

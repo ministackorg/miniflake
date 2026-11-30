@@ -96,15 +96,18 @@ func rewriteConvertTimezone(sql string) string {
 
 // Timestamp type names. TIMESTAMP_NTZ maps to TIMESTAMP and the LTZ / TZ
 // variants to TIMESTAMPTZ, wherever a type can appear (::, CAST, TRY_CAST,
-// column definitions). A precision such as TIMESTAMP_NTZ(9) is dropped.
-var reTimestampTypes = regexp.MustCompile(`(?i)\bTIMESTAMP_(NTZ|LTZ|TZ)\b(\s*\(\s*\d\s*\))?`)
+// column definitions). A precision such as TIMESTAMP_NTZ(9) is dropped, and
+// the underscore-less synonyms (TIMESTAMPNTZ, TIMESTAMPLTZ) are accepted.
+var reTimestampTypes = regexp.MustCompile(`(?i)\bTIMESTAMP_?(NTZ|LTZ|TZ)\b(\s*\(\s*\d\s*\))?`)
 
 // Snowflake accepts a space between the time and its UTC offset
 // ('2026-01-02 00:00:00 +00:00'); DuckDB does not.
 var reOffsetLiteral = regexp.MustCompile(`'(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)\s+([+-]\d{2}(?::?\d{2})?)'`)
 
-// VARIANT in a cast (::VARIANT, AS VARIANT) is JSON, as in DDL.
-var reVariantCast = regexp.MustCompile(`(?i)(::\s*|\bAS\s+)VARIANT\b`)
+// VARIANT in a cast (::VARIANT, AS VARIANT) is JSON, as in DDL. OBJECT and
+// ARRAY are JSON too; their AS form only counts as the last thing inside a
+// CAST(...), so `SELECT x AS object` stays an alias.
+var reVariantCast = regexp.MustCompile(`(?i)(::\s*|\bAS\s+)VARIANT\b|(::\s*)(?:OBJECT|ARRAY)\b|(\bAS\s+)(?:OBJECT|ARRAY)\b(\s*\))`)
 
 func rewriteTimestampTypes(sql string) string {
 	sql = replaceOutsideStrings(sql, reTimestampTypes, func(m string) string {
@@ -114,7 +117,14 @@ func rewriteTimestampTypes(sql string) string {
 		return "TIMESTAMPTZ"
 	})
 	sql = replaceOutsideStrings(sql, reVariantCast, func(m string) string {
-		return reVariantCast.FindStringSubmatch(m)[1] + "JSON"
+		g := reVariantCast.FindStringSubmatch(m)
+		switch {
+		case g[1] != "":
+			return g[1] + "JSON"
+		case g[2] != "":
+			return g[2] + "JSON"
+		}
+		return g[3] + "JSON" + g[4]
 	})
 	return reOffsetLiteral.ReplaceAllString(sql, "'$1$2'")
 }

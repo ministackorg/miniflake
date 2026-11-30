@@ -241,8 +241,8 @@ High-value contributions right now (state of the project as of v0.2.1):
 - **`ALTER SESSION SET`** — session parameters are fixed at their
   defaults today; the engine always runs in `America/Los_Angeles`.
 - **Native `VARIANT` and `MERGE`** — DuckDB 2.0 has a first-class
-  `VARIANT` type and full `MERGE INTO`; MiniFlake still maps `VARIANT`
-  to `JSON` and supports single-key upsert `MERGE` only.
+  `VARIANT` type and full `MERGE INTO`; MiniFlake still maps `VARIANT`,
+  `OBJECT` and `ARRAY` to `JSON` and supports single-key upsert `MERGE` only.
 
 ---
 
