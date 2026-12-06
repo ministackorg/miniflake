@@ -175,7 +175,7 @@ If a row says ✅, there's a Go file in `test/integration/` that uses `gosnowfla
 | | `MERGE INTO ... USING ... WHEN MATCHED/NOT MATCHED` (upsert, single-key) | ✅ |
 | | `CREATE TABLE AS SELECT` | ✅ |
 | | `COPY INTO` (CSV/JSON/Parquet via stage) | ✅ |
-| **Semi-structured** | `VARIANT`, `OBJECT`, `ARRAY` types | ✅ |
+| **Semi-structured** | `VARIANT`, `OBJECT`, `ARRAY` types (all stored as DuckDB `JSON`; element types of structured `OBJECT(...)` / `ARRAY(...)` are not enforced) | ✅ |
 | | Dot notation (`col:key`), bracket notation (`col[0]`) | ✅ |
 | | `PARSE_JSON`, `OBJECT_CONSTRUCT`, `ARRAY_AGG` | ✅ |
 | **Stages** | Internal named stages (`CREATE/DROP STAGE`) | ✅ |

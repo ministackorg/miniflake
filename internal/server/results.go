@@ -121,7 +121,8 @@ func (s *resultStore) reset() {
 
 // wireTypeFromDeclared maps a DuckDB column type to the Snowflake wire type
 // for the types whose Go value alone is ambiguous: DATE, TIME and the
-// timestamps all scan into time.Time. Other types return "" and are
+// timestamps all scan into time.Time, and JSON (VARIANT, OBJECT and ARRAY
+// columns) is reported as variant. Other types return "" and are
 // inferred from the value.
 func wireTypeFromDeclared(duckType string) string {
 	switch t := strings.ToUpper(strings.TrimSpace(duckType)); {
@@ -133,6 +134,8 @@ func wireTypeFromDeclared(duckType string) string {
 		return "timestamp_ltz"
 	case strings.HasPrefix(t, "TIMESTAMP"):
 		return "timestamp_ntz"
+	case t == "JSON":
+		return "variant"
 	}
 	return ""
 }

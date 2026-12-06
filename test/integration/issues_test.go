@@ -369,3 +369,33 @@ $$`)
 		t.Errorf("JavaScript procedure: sqlState = %s, want 0A000", e.SQLState)
 	}
 }
+
+// OBJECT / ARRAY / VARIANT columns and the TIMESTAMPNTZ synonym in DDL.
+func TestSemiStructuredColumnTypes(t *testing.T) {
+	c := oneSession(t)
+	connExec(t, c, "CREATE OR REPLACE TABLE SEMI_TYPES (OBJ OBJECT, ARR ARRAY, VAR VARIANT, TIME TIMESTAMPNTZ)")
+	connExec(t, c, "INSERT INTO SEMI_TYPES SELECT OBJECT_CONSTRUCT('k', 1), ARRAY_CONSTRUCT(1, 2), PARSE_JSON('{\"a\": 1}'), '2026-01-02 03:04:05'::TIMESTAMP_NTZ")
+
+	if got := connScalar(t, c, "SELECT COUNT(*) FROM SEMI_TYPES"); got != "1" {
+		t.Fatalf("row count = %s, want 1", got)
+	}
+	if got := connScalar(t, c, "SELECT OBJ:k::INT FROM SEMI_TYPES"); got != "1" {
+		t.Errorf("OBJ:k = %s, want 1", got)
+	}
+	if got := connScalar(t, c, "SELECT ARRAY_SIZE(ARR) FROM SEMI_TYPES"); got != "2" {
+		t.Errorf("ARRAY_SIZE(ARR) = %s, want 2", got)
+	}
+	if got := connScalar(t, c, "SELECT ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))"); got != "3" {
+		t.Errorf("ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3)) = %s, want 3", got)
+	}
+	if got := connScalar(t, c, "SELECT VAR:a::INT FROM SEMI_TYPES"); got != "1" {
+		t.Errorf("VAR:a = %s, want 1", got)
+	}
+	if got := connScalar(t, c, "SELECT TO_VARCHAR(TIME, 'YYYY-MM-DD') FROM SEMI_TYPES"); got != "2026-01-02" {
+		t.Errorf("TIME = %s, want 2026-01-02", got)
+	}
+	// The raw column reads back as JSON text through the driver.
+	if got := connScalar(t, c, "SELECT OBJ FROM SEMI_TYPES"); !regexp.MustCompile(`"?k"?\s*:\s*1`).MatchString(got) {
+		t.Errorf("OBJ = %s, want JSON containing k: 1", got)
+	}
+}
