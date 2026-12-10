@@ -168,7 +168,7 @@ If a row says ✅, there's a Go file in `test/integration/` that uses `gosnowfla
 | | Aggregations, window functions | ✅ |
 | | CTEs, `UNION`, `INTERSECT`, `EXCEPT` | ✅ |
 | | `QUALIFY` clause | ✅ |
-| | `LATERAL FLATTEN(input => arr) AS t` (alias-bound `t.value`) | ✅ |
+| | `LATERAL FLATTEN(input => arr) AS t` and `TABLE(FLATTEN(...))` (alias-bound `t.value`), over `ARRAY` / `VARIANT` columns, lists and expressions such as `TO_VARIANT(col)`; `OUTER => TRUE`. Only `value` is returned; `PATH`, `RECURSIVE`, `MODE` and objects as input are not supported | ✅ |
 | | Date/time: `CURRENT_TIMESTAMP()`, `CURRENT_TIME()`, `SYSDATE()`, `LOCALTIMESTAMP()`; `CONVERT_TIMEZONE` (2- and 3-argument); `::TIMESTAMP_NTZ/LTZ/TZ` and `CAST`; `TO_TIMESTAMP_NTZ/LTZ/TZ`; format strings in `TO_CHAR` / `TO_VARCHAR` / `TO_DATE` / `TO_TIMESTAMP` | ✅ |
 | **DDL/DML** | `CREATE/DROP TABLE`, `VIEW`, `SCHEMA`, `DATABASE` | ✅ |
 | | `INSERT`, `UPDATE`, `DELETE` | ✅ |
@@ -176,8 +176,8 @@ If a row says ✅, there's a Go file in `test/integration/` that uses `gosnowfla
 | | `CREATE TABLE AS SELECT` | ✅ |
 | | `COPY INTO` (CSV/JSON/Parquet via stage) | ✅ |
 | **Semi-structured** | `VARIANT`, `OBJECT`, `ARRAY` types (all stored as DuckDB `JSON`; element types of structured `OBJECT(...)` / `ARRAY(...)` are not enforced) | ✅ |
-| | Dot notation (`col:key`), bracket notation (`col[0]`) | ✅ |
-| | `PARSE_JSON`, `OBJECT_CONSTRUCT`, `ARRAY_AGG` | ✅ |
+| | Dot notation (`col:key`), bracket notation (`col[0]`, `f(...)[0]`, followed by a cast such as `col[0]::STRING`) | ✅ |
+| | `PARSE_JSON`, `OBJECT_CONSTRUCT`, `ARRAY_AGG`, `IS_ARRAY`, `TO_VARIANT` | ✅ |
 | **Stages** | Internal named stages (`CREATE/DROP STAGE`) | ✅ |
 | | `PUT` / `GET` commands — server-side handler works; gosnowflake intercepts client-side | 🟡 |
 | | Stage file listing (`LS @stage`, `@~`, `@%table`, `PATTERN`) | ✅ |

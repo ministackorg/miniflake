@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -397,5 +398,107 @@ func TestSemiStructuredColumnTypes(t *testing.T) {
 	// The raw column reads back as JSON text through the driver.
 	if got := connScalar(t, c, "SELECT OBJ FROM SEMI_TYPES"); !regexp.MustCompile(`"?k"?\s*:\s*1`).MatchString(got) {
 		t.Errorf("OBJ = %s, want JSON containing k: 1", got)
+	}
+}
+
+// connRows returns each row of query as its columns joined by "|", with
+// NULL for a SQL NULL.
+func connRows(t *testing.T, c *sql.Conn, query string) []string {
+	t.Helper()
+	rows, err := c.QueryContext(context.Background(), query)
+	if err != nil {
+		t.Fatalf("query %q failed: %v", query, err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for rows.Next() {
+		vals := make([]sql.NullString, len(cols))
+		ptrs := make([]interface{}, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			t.Fatalf("scan %q: %v", query, err)
+		}
+		parts := make([]string, len(vals))
+		for i, v := range vals {
+			parts[i] = "NULL"
+			if v.Valid {
+				parts[i] = v.String
+			}
+		}
+		out = append(out, strings.Join(parts, "|"))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows %q: %v", query, err)
+	}
+	return out
+}
+
+// #42: FLATTEN over ARRAY and VARIANT values, OUTER => TRUE, IS_ARRAY,
+// TO_VARIANT, and element access followed by a cast, on VARCHAR, ARRAY and
+// VARIANT columns.
+func TestFlattenAndElementAccessOnSemiStructured(t *testing.T) {
+	c := itSession(t)
+	connExec(t, c, "CREATE OR REPLACE TABLE IT_EVENTS_42 (ID INT, SITE VARCHAR, TAGS ARRAY, CAT VARIANT)")
+	connExec(t, c, `INSERT INTO IT_EVENTS_42 SELECT 1, 'Plant A, Plant B', PARSE_JSON('["Plant A","Plant B"]'), PARSE_JSON('["Cat 1"]')`)
+	connExec(t, c, `INSERT INTO IT_EVENTS_42 SELECT 2, 'Plant C', PARSE_JSON('[]'), PARSE_JSON('{"k": 1}')`)
+
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		// FLATTEN over an ARRAY column: one row per element.
+		{"SELECT f.value::STRING FROM IT_EVENTS_42 AS t, LATERAL FLATTEN(input => t.TAGS) AS f ORDER BY 1",
+			[]string{"Plant A", "Plant B"}},
+		// An expression as input, in the TABLE(...) form.
+		{`SELECT value::STRING FROM TABLE(FLATTEN(input => PARSE_JSON('["x", "y"]'))) ORDER BY 1`,
+			[]string{"x", "y"}},
+		// OUTER => TRUE keeps the row of the empty array, with a NULL value.
+		{"SELECT f.value::STRING FROM IT_EVENTS_42 AS t, LATERAL FLATTEN(input => t.TAGS, OUTER => TRUE) AS f ORDER BY t.ID, 1",
+			[]string{"Plant A", "Plant B", "NULL"}},
+		{"SELECT f.value::STRING FROM IT_EVENTS_42 AS t, LATERAL FLATTEN(input => TO_VARIANT(t.TAGS), OUTER => TRUE) AS f ORDER BY t.ID, 1",
+			[]string{"Plant A", "Plant B", "NULL"}},
+		// Without OUTER, the empty array gives no row.
+		{"SELECT COUNT(*) FROM IT_EVENTS_42 AS t, LATERAL FLATTEN(input => t.TAGS) AS f WHERE t.ID = 2",
+			[]string{"0"}},
+		// A string is not expanded: OUTER keeps its row, with a NULL value.
+		{"SELECT t.ID, f.value::STRING FROM IT_EVENTS_42 AS t, LATERAL FLATTEN(input => TO_VARIANT(t.SITE), OUTER => TRUE) AS f ORDER BY t.ID",
+			[]string{"1|NULL", "2|NULL"}},
+		// IS_ARRAY on a string, an array and a variant (an array, then an
+		// object). Booleans read back as 1 / 0, their wire format.
+		{"SELECT IS_ARRAY(TO_VARIANT(SITE)), IS_ARRAY(TO_VARIANT(TAGS)), IS_ARRAY(CAT) FROM IT_EVENTS_42 ORDER BY ID",
+			[]string{"0|1|1", "0|1|0"}},
+		// Element access followed by a cast, on a column and on a call.
+		{"SELECT CAT[0]::STRING, TO_VARIANT(TAGS)[1]::STRING FROM IT_EVENTS_42 WHERE ID = 1",
+			[]string{"Cat 1|Plant B"}},
+		{`SELECT PARSE_JSON('["x"]')[0]::STRING`,
+			[]string{"x"}},
+	} {
+		if got := connRows(t, c, tc.query); fmt.Sprintf("%q", got) != fmt.Sprintf("%q", tc.want) {
+			t.Errorf("%s\n  got  %q\n  want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// One query reads a column whether it holds a string or an array: a string
+	// is returned as is, an array gives one row per element.
+	const readValues = `SELECT DISTINCT value, from_array FROM (
+		SELECT CASE WHEN IS_ARRAY(TO_VARIANT(t.%[1]s)) THEN f.value::STRING ELSE t.%[1]s::STRING END AS value,
+			IS_ARRAY(TO_VARIANT(t.%[1]s)) AS from_array
+		FROM IT_EVENTS_42 AS t,
+			LATERAL FLATTEN(input => TO_VARIANT(t.%[1]s), OUTER => TRUE) AS f
+		WHERE t.%[1]s IS NOT NULL
+	) WHERE value IS NOT NULL ORDER BY value`
+	for col, want := range map[string][]string{
+		"SITE": {"Plant A, Plant B|0", "Plant C|0"},
+		"TAGS": {"Plant A|1", "Plant B|1"},
+	} {
+		if got := connRows(t, c, fmt.Sprintf(readValues, col)); fmt.Sprintf("%q", got) != fmt.Sprintf("%q", want) {
+			t.Errorf("values of %s = %q, want %q", col, got, want)
+		}
 	}
 }

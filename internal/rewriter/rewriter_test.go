@@ -30,24 +30,99 @@ func TestRewrite(t *testing.T) {
 		{
 			name:   "variant array access",
 			input:  "SELECT col[0] FROM t",
-			expect: "SELECT col->>0 FROM t",
+			expect: "SELECT (CAST(col AS JSON)->>0) FROM t",
+		},
+		{
+			name:   "array access followed by a cast",
+			input:  "SELECT cat[0]::STRING FROM events",
+			expect: "SELECT (CAST(cat AS JSON)->>0)::STRING FROM events",
+		},
+		{
+			name:   "array access on a qualified column",
+			input:  "SELECT t.col[1] FROM t",
+			expect: "SELECT (CAST(t.col AS JSON)->>1) FROM t",
+		},
+		{
+			name:   "chained array access",
+			input:  "SELECT col[0][1] FROM t",
+			expect: "SELECT (CAST((CAST(col AS JSON)->>0) AS JSON)->>1) FROM t",
+		},
+		{
+			name:   "array access on parse_json",
+			input:  "SELECT PARSE_JSON('[\"x\"]')[0]::STRING",
+			expect: "SELECT (CAST('[\"x\"]'::JSON AS JSON)->>0)::STRING",
+		},
+		{
+			name:   "array access on to_variant inside iff",
+			input:  "SELECT IFF(ARRAY_SIZE(TO_VARIANT(c)) = 1, TO_VARIANT(c)[0]::STRING, NULL) FROM t",
+			expect: "SELECT CASE WHEN json_array_length(CAST(to_json(c) AS JSON)) = 1 THEN (CAST(to_json(c) AS JSON)->>0)::STRING ELSE NULL END FROM t",
+		},
+		{
+			name:   "brackets in literals, quoted names and list literals untouched",
+			input:  "SELECT 'a[0]', \"b[0]\", [10] FROM t",
+			expect: "SELECT 'a[0]', \"b[0]\", [10] FROM t",
 		},
 
 		// 2. FLATTEN
 		{
 			name:   "flatten table function",
 			input:  "SELECT * FROM TABLE(FLATTEN(input => col))",
-			expect: "SELECT * FROM unnest(col) AS flat(value)",
+			expect: "SELECT * FROM (SELECT unnest(CAST(json_extract(CAST(col AS JSON), '$[*]') AS JSON[]))->>'$' AS value)",
 		},
 		{
 			name:   "flatten without input =>",
 			input:  "SELECT * FROM TABLE(FLATTEN(col))",
-			expect: "SELECT * FROM unnest(col) AS flat(value)",
+			expect: "SELECT * FROM (SELECT unnest(CAST(json_extract(CAST(col AS JSON), '$[*]') AS JSON[]))->>'$' AS value)",
+		},
+		{
+			name:   "flatten table function with an alias after a comma",
+			input:  "SELECT f.value FROM t, TABLE(FLATTEN(input => t.arr)) f",
+			expect: "SELECT f.value FROM t, (SELECT unnest(CAST(json_extract(CAST(t.arr AS JSON), '$[*]') AS JSON[]))->>'$' AS value) f",
 		},
 		{
 			name:   "lateral flatten",
 			input:  "SELECT f.value FROM t, LATERAL FLATTEN(input => t.arr) AS f",
-			expect: "SELECT f.value FROM t, LATERAL (SELECT unnest AS value FROM unnest(t.arr)) AS f",
+			expect: "SELECT f.value FROM t, LATERAL (SELECT unnest(CAST(json_extract(CAST(t.arr AS JSON), '$[*]') AS JSON[]))->>'$' AS value) AS f",
+		},
+		{
+			name:   "lateral flatten of an expression",
+			input:  "SELECT f.value FROM t, LATERAL FLATTEN(input => TO_VARIANT(t.tags)) AS f",
+			expect: "SELECT f.value FROM t, LATERAL (SELECT unnest(CAST(json_extract(CAST(to_json(t.tags) AS JSON), '$[*]') AS JSON[]))->>'$' AS value) AS f",
+		},
+		{
+			name:   "lateral flatten outer",
+			input:  "SELECT f.value FROM t,\n  LATERAL FLATTEN(input => TO_VARIANT(t.tags), OUTER => TRUE) AS f\n  WHERE t.id = 1",
+			expect: "SELECT f.value FROM t,\n  LATERAL (SELECT unnest(coalesce(nullif(CAST(json_extract(CAST(to_json(t.tags) AS JSON), '$[*]') AS JSON[]), []), [NULL::JSON]))->>'$' AS value) AS f\n  WHERE t.id = 1",
+		},
+		{
+			name:   "lateral flatten lowercase outer, alias without AS",
+			input:  "select f.value from t, lateral flatten(input => t.arr, outer => true) f",
+			expect: "select f.value from t, LATERAL (SELECT unnest(coalesce(nullif(CAST(json_extract(CAST(t.arr AS JSON), '$[*]') AS JSON[]), []), [NULL::JSON]))->>'$' AS value) f",
+		},
+		{
+			name:   "lateral flatten outer false",
+			input:  "SELECT f.value FROM t, LATERAL FLATTEN(INPUT => t.arr, OUTER => FALSE) f",
+			expect: "SELECT f.value FROM t, LATERAL (SELECT unnest(CAST(json_extract(CAST(t.arr AS JSON), '$[*]') AS JSON[]))->>'$' AS value) f",
+		},
+		{
+			name:   "lateral flatten without alias",
+			input:  "SELECT value FROM t, LATERAL FLATTEN(input => t.arr) WHERE t.id = 1",
+			expect: "SELECT value FROM t, LATERAL (SELECT unnest(CAST(json_extract(CAST(t.arr AS JSON), '$[*]') AS JSON[]))->>'$' AS value) WHERE t.id = 1",
+		},
+		{
+			name:   "two lateral flattens",
+			input:  "SELECT b.value FROM t, LATERAL FLATTEN(input => t.arr) a, LATERAL FLATTEN(input => a.value) b",
+			expect: "SELECT b.value FROM t, LATERAL (SELECT unnest(CAST(json_extract(CAST(t.arr AS JSON), '$[*]') AS JSON[]))->>'$' AS value) a, LATERAL (SELECT unnest(CAST(json_extract(CAST(a.value AS JSON), '$[*]') AS JSON[]))->>'$' AS value) b",
+		},
+		{
+			name:   "lateral flatten with an unsupported argument untouched",
+			input:  "SELECT f.value FROM t, LATERAL FLATTEN(input => t.v, path => 'a') f",
+			expect: "SELECT f.value FROM t, LATERAL FLATTEN(input => t.v, path => 'a') f",
+		},
+		{
+			name:   "flatten in a string literal untouched",
+			input:  "SELECT 'LATERAL FLATTEN(input => t.arr) f' FROM t",
+			expect: "SELECT 'LATERAL FLATTEN(input => t.arr) f' FROM t",
 		},
 
 		// 3. QUALIFY — pass through
@@ -113,6 +188,16 @@ func TestRewrite(t *testing.T) {
 		},
 
 		// 9. OBJECT_CONSTRUCT
+		{
+			name:   "is_array of to_variant",
+			input:  "SELECT IS_ARRAY(TO_VARIANT(site)) FROM events",
+			expect: "SELECT (json_type(CAST(to_json(site) AS JSON)) = 'ARRAY') FROM events",
+		},
+		{
+			name:   "to_variant",
+			input:  "SELECT TO_VARIANT(x) FROM t",
+			expect: "SELECT to_json(x) FROM t",
+		},
 		{
 			name:   "array_size of array_construct",
 			input:  "SELECT ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))",

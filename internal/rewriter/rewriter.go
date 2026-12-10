@@ -43,6 +43,8 @@ func init() {
 		rewriteSquare,
 		rewriteArrayConstruct,
 		rewriteArraySize,
+		rewriteIsArray,
+		rewriteToVariant,
 		rewriteObjectConstruct,
 		rewriteParseJSON,
 		rewriteRegexpLike,
@@ -328,11 +330,10 @@ func rewriteIdentifierFunc(sql string) string {
 // 1. VARIANT / semi-structured access
 // col:key::type → CAST(col->>'key' AS type)
 // col:key       → col->>'key'
-// col[0]        → col->>0
+// col[0]        → (CAST(col AS JSON)->>0)
 // Nested: col:key1.key2 → col->>'key1'->>'key2'
 var reVariantCastNested = regexp.MustCompile(`(?i)\b([a-zA-Z_][a-zA-Z0-9_]*):([a-zA-Z_][a-zA-Z0-9_.]*)::([\w]+(?:\([^)]*\))?)`)
 var reVariantAccessNested = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_]*):([a-zA-Z_][a-zA-Z0-9_.]*)`)
-var reVariantArrayAccess = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_]*)\[(\d+)\]`)
 
 func expandNestedKeys(col, keys string) string {
 	parts := strings.Split(keys, ".")
@@ -357,24 +358,206 @@ func rewriteVariantAccess(sql string) string {
 		m := reVariantAccessNested.FindStringSubmatch(match)
 		return expandNestedKeys(m[1], m[2])
 	})
-	// col[0] → col->>0
-	sql = replaceOutsideStrings(sql, reVariantArrayAccess, func(match string) string {
-		return reVariantArrayAccess.ReplaceAllString(match, "${1}->>${2}")
-	})
+	// col[0] → (CAST(col AS JSON)->>0)
+	return rewriteElementAccess(sql)
+}
+
+// rewriteElementAccess rewrites x[n] to (CAST(x AS JSON)->>n), where x is a
+// column (t.col), a call (TO_VARIANT(col)[0], PARSE_JSON('[1]')[0]) or a
+// parenthesized expression, written right before the '['. The parentheses
+// keep a following cast on the element: col->>0::STRING would cast the index
+// and look up the key '0'. The cast lets JSON values (ARRAY / VARIANT
+// columns) and native lists (ARRAY_CONSTRUCT) share one form, and makes
+// chains such as col[0][1] work.
+func rewriteElementAccess(sql string) string {
+	for {
+		start, bracket, end := findElementAccess(sql)
+		if start == -1 {
+			return sql
+		}
+		sql = sql[:start] + "(CAST(" + sql[start:bracket] + " AS JSON)->>" + sql[bracket+1:end-1] + ")" + sql[end:]
+	}
+}
+
+// findElementAccess finds the first [n] subscript (n a non-negative integer)
+// outside string literals and quoted identifiers, written right after a
+// column name or a closing parenthesis. It returns the start of the operand,
+// the index of '[' and the index after ']', or -1, -1, -1.
+func findElementAccess(sql string) (start, bracket, end int) {
+	var opens []int               // positions of the unclosed '('
+	lastOpen, lastClose := -1, -1 // the most recently closed (...) pair
+	for i := 0; i < len(sql); i++ {
+		switch ch := sql[i]; ch {
+		case '\'', '"':
+			// Skip the literal or quoted identifier; '' and "" escape the quote.
+			for i++; i < len(sql); i++ {
+				if sql[i] == ch {
+					if i+1 < len(sql) && sql[i+1] == ch {
+						i++
+						continue
+					}
+					break
+				}
+			}
+		case '(':
+			opens = append(opens, i)
+		case ')':
+			if len(opens) > 0 {
+				lastOpen, lastClose = opens[len(opens)-1], i
+				opens = opens[:len(opens)-1]
+			}
+		case '[':
+			j := i + 1
+			for j < len(sql) && sql[j] >= '0' && sql[j] <= '9' {
+				j++
+			}
+			if j == i+1 || j >= len(sql) || sql[j] != ']' || i == 0 {
+				continue
+			}
+			s := i
+			if sql[i-1] == ')' {
+				if lastClose != i-1 {
+					continue
+				}
+				s = lastOpen
+			}
+			// Extend over the column or function name before it.
+			for s > 0 && isIdentOrDot(sql[s-1]) {
+				s--
+			}
+			if s == i || (sql[s] >= '0' && sql[s] <= '9') || sql[s] == '.' {
+				continue
+			}
+			return s, i, j + 1
+		}
+	}
+	return -1, -1, -1
+}
+
+func isIdentOrDot(ch byte) bool {
+	return ch == '_' || ch == '$' || ch == '.' ||
+		(ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+}
+
+// 2. FLATTEN → a subquery with one row per element of the input array, in a
+// column named value: LATERAL FLATTEN(input => x) AS f and
+// TABLE(FLATTEN(input => x)) f are both read as f.value. The alias and the
+// join around the call are left as they are.
+//
+// The input is cast to JSON, so ARRAY and VARIANT columns (stored as JSON)
+// and native lists (ARRAY_CONSTRUCT, [1, 2]) are read alike, and the
+// elements come from the JSON path $[*]: a scalar, an object, an empty
+// array or NULL has none. The value is the element as text (->>'$'), as for
+// col:key, so f.value::STRING of the element "abc" is abc, without quotes.
+// With OUTER => TRUE, an input without elements gives one row with a NULL
+// value, as in Snowflake.
+//
+// PATH, RECURSIVE and MODE are not supported: such a call is left unchanged,
+// so DuckDB fails on FLATTEN rather than return wrong rows.
+var (
+	reLateralFlattenCall = regexp.MustCompile(`(?i)\bLATERAL\s+FLATTEN\s*\(`)
+	reTableFlattenCall   = regexp.MustCompile(`(?i)\bTABLE\s*\(\s*FLATTEN\s*\(`)
+	reNamedArg           = regexp.MustCompile(`(?s)^([A-Za-z_]+)\s*=>\s*(.*)$`)
+)
+
+func rewriteFlatten(sql string) string {
+	sql = rewriteFlattenCalls(sql, reLateralFlattenCall, false)
+	return rewriteFlattenCalls(sql, reTableFlattenCall, true)
+}
+
+// rewriteFlattenCalls rewrites every call matched by re (which ends with
+// FLATTEN's '(') outside string literals. In the TABLE(...) form the closing
+// parenthesis of TABLE is replaced too.
+func rewriteFlattenCalls(sql string, re *regexp.Regexp, tableForm bool) string {
+	from := 0
+	for from < len(sql) {
+		loc := re.FindStringIndex(sql[from:])
+		if loc == nil {
+			break
+		}
+		start, open := from+loc[0], from+loc[1]-1
+		from += loc[1]
+		if inStringLiteral(sql, start) {
+			continue
+		}
+		args, end := extractFuncArgs(sql, open)
+		if end == -1 {
+			continue
+		}
+		if tableForm {
+			rest := strings.TrimLeft(sql[end+1:], " \t\r\n")
+			if !strings.HasPrefix(rest, ")") {
+				continue
+			}
+			end = len(sql) - len(rest)
+		}
+		sub, ok := flattenSubquery(args)
+		if !ok {
+			continue
+		}
+		if !tableForm {
+			sub = "LATERAL " + sub
+		}
+		sql = sql[:start] + sub + sql[end+1:]
+		// Resume at the subquery: a FLATTEN nested in the input comes next.
+		from = start
+	}
 	return sql
 }
 
-// 2. FLATTEN
-var reFlattenTable = regexp.MustCompile(`(?i)TABLE\s*\(\s*FLATTEN\s*\(\s*(?:input\s*=>\s*)?([^)]+)\)\s*\)`)
-var reLateralFlatten = regexp.MustCompile(`(?i),?\s*LATERAL\s+FLATTEN\s*\(\s*(?:input\s*=>\s*)?([^)]+)\)\s+(?:AS\s+)?(\w+)`)
+// flattenSubquery translates FLATTEN's arguments: INPUT (named, or the only
+// positional argument) and an optional OUTER => TRUE | FALSE. It returns
+// false for any other argument.
+func flattenSubquery(args []string) (string, bool) {
+	input, outer := "", false
+	for i, arg := range args {
+		m := reNamedArg.FindStringSubmatch(arg)
+		if m == nil {
+			if i > 0 {
+				return "", false
+			}
+			input = arg
+			continue
+		}
+		value := strings.TrimSpace(m[2])
+		switch strings.ToUpper(m[1]) {
+		case "INPUT":
+			input = value
+		case "OUTER":
+			switch strings.ToUpper(value) {
+			case "TRUE":
+				outer = true
+			case "FALSE":
+				outer = false
+			default:
+				return "", false
+			}
+		default:
+			return "", false
+		}
+	}
+	if input == "" {
+		return "", false
+	}
+	// The outer CAST keeps the type JSON[] when the input is a NULL literal.
+	elems := "CAST(json_extract(CAST(" + input + " AS JSON), '$[*]') AS JSON[])"
+	if outer {
+		elems = "coalesce(nullif(" + elems + ", []), [NULL::JSON])"
+	}
+	return "(SELECT unnest(" + elems + ")->>'$' AS value)", true
+}
 
-func rewriteFlatten(sql string) string {
-	// Snowflake's FLATTEN returns the columns (seq, key, path, index, value, this).
-	// DuckDB's unnest returns a single column named "unnest". Alias the unnest
-	// result as <alias>(value) so the common `<alias>.value` projection works.
-	sql = reFlattenTable.ReplaceAllString(sql, "unnest($1) AS flat(value)")
-	sql = reLateralFlatten.ReplaceAllString(sql, ", LATERAL (SELECT unnest AS value FROM unnest($1)) AS $2")
-	return sql
+// inStringLiteral reports whether position i of sql is inside a
+// single-quoted string literal. A doubled quote (an escaped quote) toggles
+// the state twice, so it cancels out.
+func inStringLiteral(sql string, i int) bool {
+	in := false
+	for j := 0; j < i; j++ {
+		if sql[j] == '\'' {
+			in = !in
+		}
+	}
+	return in
 }
 
 // 5. IFF(cond, true_val, false_val) → CASE WHEN cond THEN true_val ELSE false_val END
@@ -451,6 +634,23 @@ func rewriteArraySize(sql string) string {
 			return "json_array_length()"
 		}
 		return "json_array_length(CAST(" + args[0] + " AS JSON))"
+	})
+}
+
+// 8. IS_ARRAY(v) → (json_type(CAST(v AS JSON)) = 'ARRAY'). It is NULL for a
+// NULL input, and FALSE for a value that is not an array (JSON null included).
+func rewriteIsArray(sql string) string {
+	return replaceFuncCall(sql, "IS_ARRAY", func(args []string) string {
+		return "(json_type(CAST(" + strings.Join(args, ", ") + " AS JSON)) = 'ARRAY')"
+	})
+}
+
+// 8. TO_VARIANT(x) → to_json(x): a string becomes a JSON string ('a' is
+// "a"), a JSON value (VARIANT, OBJECT or ARRAY column) is kept as is, and a
+// native list or struct becomes a JSON array or object.
+func rewriteToVariant(sql string) string {
+	return replaceFuncCall(sql, "TO_VARIANT", func(args []string) string {
+		return "to_json(" + strings.Join(args, ", ") + ")"
 	})
 }
 

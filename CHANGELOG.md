@@ -6,7 +6,30 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- **`IS_ARRAY` and `TO_VARIANT`.** `IS_ARRAY(v)` is `TRUE` for an array,
+  `FALSE` for any other value and `NULL` for `NULL`. `TO_VARIANT(x)` turns a
+  string into a JSON string and keeps a VARIANT / OBJECT / ARRAY value as it
+  is, so `IS_ARRAY(TO_VARIANT(col))` works on `VARCHAR` and `ARRAY` columns
+  alike. (#42)
+
 ### Fixed
+- **`FLATTEN` over ARRAY / VARIANT values.** `LATERAL FLATTEN(input => col)`
+  and `TABLE(FLATTEN(...))` failed with `UNNEST requires a single list or
+  array as input` on any `ARRAY` or `VARIANT` column, because they are stored
+  as JSON. They now return one row per element; a scalar, an object, an
+  empty array or `NULL` returns none. The input can be an expression such as
+  `TO_VARIANT(t.col)` (a nested call made the rewrite stop at its first `)`),
+  and `OUTER => TRUE` returns one row with a `NULL` value for an input
+  without elements; it was passed to DuckDB as an argument before. A `WHERE`
+  right after an unaliased `LATERAL FLATTEN(...)` is no longer taken for the
+  alias. `PATH`, `RECURSIVE` and `MODE` are not supported: such a call is
+  left unchanged. (#42)
+- **Element access followed by a cast.** `col[0]::STRING` became
+  `col->>0::STRING`, which casts the index and returns `NULL`; it now
+  returns the element. Calls can be indexed too: `TO_VARIANT(col)[0]`,
+  `PARSE_JSON('["x"]')[0]` (which failed with `ARRAY type size must be at
+  least 1`), and chains such as `col[0][1]`. (#42)
 - **`OBJECT` and `ARRAY` column types.** `CREATE TABLE t (o OBJECT, a ARRAY)`
   failed with `Type with name OBJECT does not exist`; both now map to
   `JSON` like `VARIANT`, including structured forms (`OBJECT(a INT)`,
