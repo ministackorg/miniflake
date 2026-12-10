@@ -30,25 +30,10 @@ func TestRewrite(t *testing.T) {
 		{
 			name:   "variant array access",
 			input:  "SELECT col[0] FROM t",
-			expect: "SELECT col->>0 FROM t",
+			expect: "SELECT (col->>0) FROM t",
 		},
 
-		// 2. FLATTEN
-		{
-			name:   "flatten table function",
-			input:  "SELECT * FROM TABLE(FLATTEN(input => col))",
-			expect: "SELECT * FROM unnest(col) AS flat(value)",
-		},
-		{
-			name:   "flatten without input =>",
-			input:  "SELECT * FROM TABLE(FLATTEN(col))",
-			expect: "SELECT * FROM unnest(col) AS flat(value)",
-		},
-		{
-			name:   "lateral flatten",
-			input:  "SELECT f.value FROM t, LATERAL FLATTEN(input => t.arr) AS f",
-			expect: "SELECT f.value FROM t, LATERAL (SELECT unnest AS value FROM unnest(t.arr)) AS f",
-		},
+		// 2. FLATTEN: see semistructured_test.go
 
 		// 3. QUALIFY — pass through
 		{
@@ -128,7 +113,7 @@ func TestRewrite(t *testing.T) {
 		{
 			name:   "parse_json",
 			input:  "SELECT PARSE_JSON('{\"a\": 1}')",
-			expect: "SELECT '{\"a\": 1}'::JSON",
+			expect: "SELECT CAST('{\"a\": 1}' AS JSON)",
 		},
 
 		// 11. TO_VARCHAR / TO_CHAR / TO_NUMBER / TO_DATE / TO_TIMESTAMP

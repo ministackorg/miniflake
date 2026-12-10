@@ -168,7 +168,7 @@ If a row says ✅, there's a Go file in `test/integration/` that uses `gosnowfla
 | | Aggregations, window functions | ✅ |
 | | CTEs, `UNION`, `INTERSECT`, `EXCEPT` | ✅ |
 | | `QUALIFY` clause | ✅ |
-| | `LATERAL FLATTEN(input => arr) AS t` (alias-bound `t.value`) | ✅ |
+| | `LATERAL FLATTEN(...)` / `TABLE(FLATTEN(...))` over `ARRAY`, `VARIANT`, `OBJECT` and native lists: `KEY`, `PATH`, `INDEX`, `VALUE`, `THIS` columns; `PATH`, `OUTER`, `RECURSIVE`, `MODE` arguments (`SEQ` is always `NULL`) | ✅ |
 | | Date/time: `CURRENT_TIMESTAMP()`, `CURRENT_TIME()`, `SYSDATE()`, `LOCALTIMESTAMP()`; `CONVERT_TIMEZONE` (2- and 3-argument); `::TIMESTAMP_NTZ/LTZ/TZ` and `CAST`; `TO_TIMESTAMP_NTZ/LTZ/TZ`; format strings in `TO_CHAR` / `TO_VARCHAR` / `TO_DATE` / `TO_TIMESTAMP` | ✅ |
 | **DDL/DML** | `CREATE/DROP TABLE`, `VIEW`, `SCHEMA`, `DATABASE` | ✅ |
 | | `INSERT`, `UPDATE`, `DELETE` | ✅ |
@@ -176,8 +176,8 @@ If a row says ✅, there's a Go file in `test/integration/` that uses `gosnowfla
 | | `CREATE TABLE AS SELECT` | ✅ |
 | | `COPY INTO` (CSV/JSON/Parquet via stage) | ✅ |
 | **Semi-structured** | `VARIANT`, `OBJECT`, `ARRAY` types (all stored as DuckDB `JSON`; element types of structured `OBJECT(...)` / `ARRAY(...)` are not enforced) | ✅ |
-| | Dot notation (`col:key`), bracket notation (`col[0]`) | ✅ |
-| | `PARSE_JSON`, `OBJECT_CONSTRUCT`, `ARRAY_AGG` | ✅ |
+| | Dot notation (`col:key`), bracket notation (`col[0]`, `col['key']`, `expr[0]`), with casts (`col[0]::STRING`) | ✅ |
+| | `PARSE_JSON`, `TO_VARIANT`, `IS_ARRAY`, `IS_OBJECT`, `OBJECT_CONSTRUCT`, `ARRAY_AGG`; `variant::STRING` drops the JSON quotes | ✅ |
 | **Stages** | Internal named stages (`CREATE/DROP STAGE`) | ✅ |
 | | `PUT` / `GET` commands — server-side handler works; gosnowflake intercepts client-side | 🟡 |
 | | Stage file listing (`LS @stage`, `@~`, `@%table`, `PATTERN`) | ✅ |
@@ -250,7 +250,7 @@ Client (gosnowflake / Python / JDBC / Node.js)
    +--------------+
    | SQL Rewriter |  Snowflake SQL -> DuckDB SQL (semi-structured access,
    |              |  function-name mappings, MERGE → INSERT … ON CONFLICT,
-   |              |  LATERAL FLATTEN → LATERAL unnest)
+   |              |  FLATTEN → LATERAL json_each)
    +--------------+
           |
           v

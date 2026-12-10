@@ -6,21 +6,54 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-10
+
+### Added
+- **`IS_ARRAY`, `IS_OBJECT` and `TO_VARIANT`.** `IS_ARRAY(TO_VARIANT(col))`
+  is `FALSE` for a string, `TRUE` for an array; SQL `NULL` gives `NULL`.
+  (#42) Reported by @clemtfvr.
+- **Full `FLATTEN`.** The `SEQ`, `KEY`, `PATH`, `INDEX`, `VALUE` and `THIS`
+  columns, and the `PATH`, `OUTER`, `RECURSIVE` and `MODE` arguments, named
+  or positional. `OUTER => TRUE` returns one row with a `NULL` value when
+  there is nothing to expand. `SEQ` is always `NULL`. (#42)
+
 ### Fixed
+- **`FLATTEN` over `ARRAY` and `VARIANT` input.** `LATERAL FLATTEN(input =>
+  col)` failed with `UNNEST requires a single list or array` on any
+  `ARRAY` / `VARIANT` column, and only worked on native lists. An `OUTER =>`
+  argument was passed into the input, and a nested call such as
+  `FLATTEN(input => TO_VARIANT(col))` was not rewritten at all. Both
+  `LATERAL FLATTEN(...)` and `TABLE(FLATTEN(...))` now work on columns,
+  expressions, `PARSE_JSON` and `ARRAY_CONSTRUCT` values. A scalar input
+  expands to no rows. (#42)
+- **Casting a VARIANT to a string.** `v::STRING`, `::VARCHAR`, `::TEXT` and
+  `CAST(v AS STRING)` kept the JSON quotes (`"Plant A"`); a VARIANT string
+  now casts to `Plant A`, JSON `null` to `NULL`, and objects and arrays to
+  their JSON text. This includes `f.value::STRING` after `FLATTEN`. (#42)
+- **Bracket access followed by a cast.** `col[0]::STRING` returned `NULL`
+  because the cast bound to the index. Bracket access now also works on
+  expressions (`PARSE_JSON(s)[0]`, `TO_VARIANT(c)[1]`), with string keys
+  (`col['key']`), chained (`col['a'][0]`), after a path (`col:items[0]`),
+  and on qualified columns (`f.value:name`). (#42)
+- **`PARSE_JSON` on an expression.** `PARSE_JSON(a || b)` applied the
+  conversion to `b` only. (#42)
 - **`OBJECT` and `ARRAY` column types.** `CREATE TABLE t (o OBJECT, a ARRAY)`
   failed with `Type with name OBJECT does not exist`; both now map to
   `JSON` like `VARIANT`, including structured forms (`OBJECT(a INT)`,
   `ARRAY(INT)`) and `::OBJECT` / `::ARRAY` casts. Columns named `object`,
   `array` or `variant`, and the words inside string literals, are left alone.
+  (#40, #41) Contributed by @ivanmarban.
 - **`TIMESTAMPNTZ` / `TIMESTAMPLTZ` synonyms.** The underscore-less Snowflake
-  type names are accepted in DDL and casts.
+  type names are accepted in DDL and casts. (#40, #41) Contributed by
+  @ivanmarban.
 - **VARIANT / OBJECT / ARRAY results.** JSON columns are returned as valid
   JSON text (`{"k":1}`) instead of Go's `map[k:1]`, and are typed `variant`
-  on the wire.
+  on the wire. (#41)
 - **`ARRAY_SIZE` on ARRAY / VARIANT columns.** It counted the characters of
   the JSON text (`[1,2]` gave 5); it now returns the element count. Nested
   calls such as `ARRAY_SIZE(ARRAY_CONSTRUCT(1, 2, 3))` were also broken,
   because commas inside `[...]` and `{...}` split the function arguments.
+  (#41)
 
 ## [0.2.1] - 2026-11-18
 
@@ -344,7 +377,8 @@ gosnowflake driver in `test/integration/`.
   the cutoff is more recent than every snapshot, so the query returns
   "no snapshot at or before". Matches the Snowflake semantic.
 
-[Unreleased]: https://github.com/ministackorg/miniflake/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/ministackorg/miniflake/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/ministackorg/miniflake/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/ministackorg/miniflake/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ministackorg/miniflake/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/ministackorg/miniflake/compare/v0.1.4...v0.1.5

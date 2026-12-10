@@ -399,3 +399,84 @@ func TestSemiStructuredColumnTypes(t *testing.T) {
 		t.Errorf("OBJ = %s, want JSON containing k: 1", got)
 	}
 }
+
+// connColumn returns the first column of every row as strings ("<nil>" for
+// NULL).
+func connColumn(t *testing.T, c *sql.Conn, query string) []string {
+	t.Helper()
+	rows, err := c.QueryContext(context.Background(), query)
+	if err != nil {
+		t.Fatalf("query %q failed: %v", query, err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var v sql.NullString
+		if err := rows.Scan(&v); err != nil {
+			t.Fatalf("scan %q: %v", query, err)
+		}
+		if v.Valid {
+			out = append(out, v.String)
+		} else {
+			out = append(out, "<nil>")
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows %q: %v", query, err)
+	}
+	return out
+}
+
+// #42: FLATTEN over ARRAY / VARIANT columns and expressions (with OUTER),
+// IS_ARRAY / TO_VARIANT, and element access followed by a cast.
+func TestFlattenSemiStructured(t *testing.T) {
+	c := oneSession(t)
+	connExec(t, c, "CREATE OR REPLACE TABLE FLAT_EVENTS (ID INT, SITE VARCHAR, TAGS ARRAY, CAT VARIANT)")
+	connExec(t, c, `INSERT INTO FLAT_EVENTS SELECT 1, 'Plant A, Plant B', PARSE_JSON('["Plant A","Plant B"]'), PARSE_JSON('["Cat 1"]')`)
+	connExec(t, c, `INSERT INTO FLAT_EVENTS SELECT 2, 'Plant C', PARSE_JSON('[]'), PARSE_JSON('{"k": "v", "n": [1, 2]}')`)
+
+	check := func(query string, want ...string) {
+		t.Helper()
+		got := connColumn(t, c, query)
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s\n  got  %q\n  want %q", query, got, want)
+		}
+	}
+
+	// 1. FLATTEN over an ARRAY column.
+	check("SELECT f.value::STRING AS v FROM FLAT_EVENTS AS t, LATERAL FLATTEN(input => t.tags) AS f ORDER BY v",
+		"Plant A", "Plant B")
+	// 2. IS_ARRAY / TO_VARIANT. BOOLEAN travels as "1" / "0", as in
+	// Snowflake's JSON result format, and scans into a string as such.
+	check("SELECT IS_ARRAY(TO_VARIANT(site)) FROM FLAT_EVENTS ORDER BY id", "0", "0")
+	check("SELECT IS_ARRAY(tags) FROM FLAT_EVENTS ORDER BY id", "1", "1")
+	check("SELECT IS_OBJECT(cat) FROM FLAT_EVENTS ORDER BY id", "0", "1")
+	// 3. OUTER => TRUE on a column and on an expression: the empty array
+	// yields one row with a NULL value.
+	for _, input := range []string{"t.tags", "TO_VARIANT(t.tags)"} {
+		check("SELECT f.value::STRING AS v FROM FLAT_EVENTS AS t, LATERAL FLATTEN(input => "+input+", OUTER => TRUE) AS f ORDER BY t.id, v",
+			"Plant A", "Plant B", "<nil>")
+	}
+	check("SELECT COUNT(*) FROM FLAT_EVENTS AS t, LATERAL FLATTEN(input => t.tags) AS f", "2")
+	// A string is not expanded.
+	check("SELECT COUNT(*) FROM FLAT_EVENTS AS t, LATERAL FLATTEN(input => TO_VARIANT(t.site)) AS f", "0")
+	// 4. Element access followed by a cast.
+	check("SELECT cat[0]::STRING FROM FLAT_EVENTS WHERE id = 1", "Cat 1")
+	check(`SELECT PARSE_JSON('["x"]')[0]::STRING`, "x")
+	check("SELECT TO_VARIANT(tags)[1]::STRING FROM FLAT_EVENTS WHERE id = 1", "Plant B")
+	check("SELECT cat:n[1]::INT FROM FLAT_EVENTS WHERE id = 2", "2")
+
+	// Output columns over an object and an array.
+	check("SELECT f.key || '=' || f.value::STRING || '@' || f.path FROM FLAT_EVENTS t, LATERAL FLATTEN(input => t.cat) f WHERE t.id = 2 ORDER BY f.key",
+		"k=v@k", "n=[1,2]@n")
+	check("SELECT f.index || ':' || f.path FROM TABLE(FLATTEN(input => PARSE_JSON('[10, 20]'))) f ORDER BY f.index",
+		"0:[0]", "1:[1]")
+	check("SELECT f.path FROM FLAT_EVENTS t, LATERAL FLATTEN(input => t.cat, path => 'n') f WHERE t.id = 2 ORDER BY f.index",
+		"n[0]", "n[1]")
+	check(`SELECT f.path FROM TABLE(FLATTEN(input => PARSE_JSON('{"a": [1, {"b": 2}]}'), recursive => TRUE)) f ORDER BY f.path`,
+		"a", "a[0]", "a[1]", "a[1].b")
+	// Native lists (ARRAY_CONSTRUCT) still flatten.
+	check("SELECT f.value::INT AS v FROM TABLE(FLATTEN(ARRAY_CONSTRUCT(3, 1, 2))) f ORDER BY v", "1", "2", "3")
+	// A VARIANT holding a string casts without its JSON quotes.
+	check(`SELECT PARSE_JSON('"plain"')::STRING`, "plain")
+}
