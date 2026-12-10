@@ -34,6 +34,8 @@ func init() {
 		rewriteIdentifierFunc,
 		rewriteVariantAccess,
 		rewriteFlatten,
+		rewriteVariantFunctions,
+		rewriteStringCasts,
 		rewriteTableFunctionCall,
 		rewriteIFF,
 		rewriteNVL2,
@@ -328,17 +330,25 @@ func rewriteIdentifierFunc(sql string) string {
 // 1. VARIANT / semi-structured access
 // col:key::type → CAST(col->>'key' AS type)
 // col:key       → col->>'key'
-// col[0]        → col->>0
-// Nested: col:key1.key2 → col->>'key1'->>'key2'
-var reVariantCastNested = regexp.MustCompile(`(?i)\b([a-zA-Z_][a-zA-Z0-9_]*):([a-zA-Z_][a-zA-Z0-9_.]*)::([\w]+(?:\([^)]*\))?)`)
-var reVariantAccessNested = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_]*):([a-zA-Z_][a-zA-Z0-9_.]*)`)
-var reVariantArrayAccess = regexp.MustCompile(`\b([a-zA-Z_][a-zA-Z0-9_]*)\[(\d+)\]`)
+// Nested: col:key1.key2[0] → col->>'key1'->>'key2'->>0
+// expr[0], expr['key'] → (expr->>0), (expr->>'key') (rewriteSubscripts)
+const variantPath = `[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*|\[\s*\d+\s*\])*`
+
+// The column may be qualified (t.col:key, f.value:name).
+const variantColumn = `[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*`
+
+var reVariantCastNested = regexp.MustCompile(`(?i)\b(` + variantColumn + `):(` + variantPath + `)::([\w]+(?:\([^)]*\))?)`)
+var reVariantAccessNested = regexp.MustCompile(`\b(` + variantColumn + `):(` + variantPath + `)`)
+var rePathSegment = regexp.MustCompile(`[a-zA-Z_][a-zA-Z0-9_]*|\[\s*(\d+)\s*\]`)
 
 func expandNestedKeys(col, keys string) string {
-	parts := strings.Split(keys, ".")
-	result := col + "->>" + "'" + parts[0] + "'"
-	for _, p := range parts[1:] {
-		result += "->>" + "'" + p + "'"
+	result := col
+	for _, m := range rePathSegment.FindAllStringSubmatch(keys, -1) {
+		if m[1] != "" {
+			result += "->>" + m[1]
+		} else {
+			result += "->>'" + m[0] + "'"
+		}
 	}
 	return result
 }
@@ -357,25 +367,10 @@ func rewriteVariantAccess(sql string) string {
 		m := reVariantAccessNested.FindStringSubmatch(match)
 		return expandNestedKeys(m[1], m[2])
 	})
-	// col[0] → col->>0
-	sql = replaceOutsideStrings(sql, reVariantArrayAccess, func(match string) string {
-		return reVariantArrayAccess.ReplaceAllString(match, "${1}->>${2}")
-	})
-	return sql
+	return rewriteSubscripts(sql)
 }
 
-// 2. FLATTEN
-var reFlattenTable = regexp.MustCompile(`(?i)TABLE\s*\(\s*FLATTEN\s*\(\s*(?:input\s*=>\s*)?([^)]+)\)\s*\)`)
-var reLateralFlatten = regexp.MustCompile(`(?i),?\s*LATERAL\s+FLATTEN\s*\(\s*(?:input\s*=>\s*)?([^)]+)\)\s+(?:AS\s+)?(\w+)`)
-
-func rewriteFlatten(sql string) string {
-	// Snowflake's FLATTEN returns the columns (seq, key, path, index, value, this).
-	// DuckDB's unnest returns a single column named "unnest". Alias the unnest
-	// result as <alias>(value) so the common `<alias>.value` projection works.
-	sql = reFlattenTable.ReplaceAllString(sql, "unnest($1) AS flat(value)")
-	sql = reLateralFlatten.ReplaceAllString(sql, ", LATERAL (SELECT unnest AS value FROM unnest($1)) AS $2")
-	return sql
-}
+// 2. FLATTEN, TO_VARIANT, IS_ARRAY, string casts: see semistructured.go.
 
 // 5. IFF(cond, true_val, false_val) → CASE WHEN cond THEN true_val ELSE false_val END
 func rewriteIFF(sql string) string {
@@ -469,13 +464,14 @@ func rewriteObjectConstruct(sql string) string {
 	})
 }
 
-// 10. PARSE_JSON(str) → str::JSON
+// 10. PARSE_JSON(str) → CAST(str AS JSON). A CAST, not str::JSON: an
+// expression argument (a || b) or a following [0] would bind to JSON.
 func rewriteParseJSON(sql string) string {
 	return replaceFuncCall(sql, "PARSE_JSON", func(args []string) string {
 		if len(args) < 1 {
 			return "PARSE_JSON()"
 		}
-		return args[0] + "::JSON"
+		return "CAST(" + args[0] + " AS JSON)"
 	})
 }
 
